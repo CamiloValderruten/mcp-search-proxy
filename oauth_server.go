@@ -413,7 +413,7 @@ func (s *OAuthServer) HandleToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.server.HandleTokenRequest(w, r); err != nil {
-		s.logger.Warn("oauth token request failed", "err", err, "form", r.Form)
+		s.logger.Warn("oauth token request failed", "err", err, "grant_type", r.Form.Get("grant_type"), "client_id", r.Form.Get("client_id"))
 	}
 }
 
