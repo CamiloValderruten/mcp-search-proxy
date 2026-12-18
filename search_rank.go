@@ -462,7 +462,7 @@ func (p *Proxy) searchLexical(ctx context.Context, query, server string, limit i
 
 	var matches []scoredTool
 	for _, item := range scored {
-		score := item.direct
+		var score float64
 		if anyDirect {
 			if item.direct == 0 {
 				continue

@@ -114,7 +114,6 @@ type OAuthServer struct {
 	manager     *manage.Manager
 	server      *server.Server
 	clientStore *PersistentClientStore
-	tokenStore  oauth2.TokenStore
 	googleAuth  *GoogleAuthHandler
 	proxy       *Proxy
 	publicURL   string
