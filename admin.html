@@ -1,0 +1,727 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Servers</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&family=Outfit:wght@340;430;520&display=swap" rel="stylesheet">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0c0b0a;
+    --ink: #f6f1ea;
+    --muted: #a39b92;
+    --faint: #6f6860;
+    --line: rgba(246, 241, 234, 0.1);
+    --line-strong: rgba(246, 241, 234, 0.18);
+    --gold: #d7b58a;
+    --gold-deep: #b8895a;
+    --rose: #e7b2aa;
+    --sage: #9dbea8;
+    --card: rgba(22, 20, 18, 0.72);
+    --serif: "Fraunces", "Iowan Old Style", Palatino, Georgia, serif;
+    --sans: "Outfit", "Avenir Next", "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { min-height: 100%; }
+  body {
+    margin: 0;
+    font: 430 15px/1.5 var(--sans);
+    color: var(--ink);
+    background:
+      radial-gradient(900px 420px at 0% -10%, rgba(215, 181, 138, 0.16), transparent 60%),
+      radial-gradient(700px 380px at 100% 0%, rgba(120, 138, 156, 0.1), transparent 55%),
+      var(--bg);
+  }
+  header, main { position: relative; width: min(1120px, calc(100% - 40px)); margin: 0 auto; }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 24px;
+    padding: 36px 0 8px;
+  }
+  .eyebrow {
+    margin: 0 0 8px;
+    color: var(--gold);
+    font-size: 11px;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+  }
+  h1 {
+    margin: 0;
+    font-family: var(--serif);
+    font-weight: 500;
+    font-size: clamp(2.4rem, 4vw, 3.4rem);
+    letter-spacing: -0.035em;
+    line-height: 0.95;
+  }
+  h2 {
+    margin: 0;
+    font-family: var(--serif);
+    font-weight: 500;
+    font-size: 1.65rem;
+    letter-spacing: -0.03em;
+  }
+  .sub { margin: 10px 0 0; max-width: 36rem; color: var(--muted); }
+  #who {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    color: var(--muted);
+    font-size: 13px;
+    padding-bottom: 6px;
+  }
+  button, input, textarea, select { font: inherit; color: inherit; }
+  button, .button {
+    border: 1px solid var(--line-strong);
+    background: rgba(255,255,255,0.03);
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 9px 16px;
+    cursor: pointer;
+    letter-spacing: 0.01em;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+  }
+  button:hover, .button:hover { background: rgba(255,255,255,0.07); border-color: rgba(246,241,234,0.32); }
+  button:active { transform: translateY(1px); }
+  button.primary, a.button {
+    background: var(--ink);
+    color: #1a1613;
+    border-color: transparent;
+    font-weight: 520;
+    text-decoration: none;
+  }
+  button.primary:hover, a.button:hover { background: #fffaf4; }
+  button.danger {
+    background: transparent;
+    color: var(--rose);
+    border-color: rgba(231, 178, 170, 0.35);
+  }
+  button.danger:hover { background: rgba(231, 178, 170, 0.08); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  input, textarea, select {
+    width: 100%;
+    padding: 12px 14px;
+    background: rgba(255,255,255,0.025);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    outline: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  textarea { min-height: 96px; resize: vertical; font-variant-ligatures: none; }
+  input::placeholder, textarea::placeholder { color: var(--faint); }
+  input:focus, textarea:focus, select:focus {
+    border-color: rgba(215, 181, 138, 0.75);
+    box-shadow: 0 0 0 4px rgba(215, 181, 138, 0.14);
+  }
+  input[readonly] { color: var(--muted); }
+  input[type="checkbox"], input[type="radio"] { width: auto; padding: 0; }
+  label.check input {
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    border-radius: 5px;
+    border: 1px solid var(--line-strong);
+    background: rgba(255,255,255,0.04);
+    display: grid;
+    place-content: center;
+  }
+  label.check input:checked { background: var(--ink); border-color: var(--ink); }
+  label.check input:checked::after {
+    content: "";
+    width: 8px;
+    height: 4px;
+    border-left: 1.5px solid #1a1613;
+    border-bottom: 1.5px solid #1a1613;
+    transform: rotate(-45deg) translateY(-1px);
+  }
+  label.check span { display: inline; white-space: nowrap; }
+  select { appearance: none; background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-position: calc(100% - 18px) 55%, calc(100% - 12px) 55%; background-size: 6px 6px, 6px 6px; background-repeat: no-repeat; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 22px;
+    padding: 18px;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.22);
+    backdrop-filter: blur(18px);
+  }
+  .layout { display: grid; grid-template-columns: 320px 1fr; gap: 18px; padding: 22px 0 56px; align-items: start; }
+  .stack { display: flex; flex-direction: column; gap: 14px; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > input, .row > label { flex: 1; }
+  .row > button { flex: 0 0 auto; }
+  label { display: block; margin: 14px 0 0; }
+  label > span, .field-label {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 7px;
+    color: #d9d0c6;
+    font-size: 12px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .meta, .hint { color: var(--muted); font-size: 12.5px; letter-spacing: 0; text-transform: none; }
+  .hint { margin: 8px 0 0; line-height: 1.45; }
+  #env-hints:empty { display: none; }
+  #list, #hits { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+  #list button, #hits button {
+    width: 100%;
+    text-align: left;
+    border-radius: 14px;
+    border-color: transparent;
+    background: transparent;
+    padding: 10px 12px;
+  }
+  #list button {
+    display: grid;
+    grid-template-columns: 10px 1fr;
+    column-gap: 12px;
+    align-items: center;
+  }
+  #list button .dot { grid-column: 1; grid-row: 1 / span 2; }
+  #list button .srv-name { grid-column: 2; grid-row: 1; }
+  #list button .srv-name, #hits .srv-name { font-weight: 520; letter-spacing: -0.01em; }
+  #list button .meta { grid-column: 2; grid-row: 2; }
+  #hits .meta { margin-top: 4px; }
+  #list button.active {
+    background: rgba(215, 181, 138, 0.1);
+    border-color: rgba(215, 181, 138, 0.28);
+  }
+  #hits button { display: block; }
+  .hit-top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+  .kind {
+    color: var(--gold);
+    font-size: 11px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+  .dot {
+    width: 8px; height: 8px; border-radius: 99px;
+    background: var(--faint);
+    box-shadow: 0 0 0 4px rgba(255,255,255,0.03);
+  }
+  .dot.ok { background: var(--sage); box-shadow: 0 0 0 4px rgba(157,190,168,0.12); }
+  .dot.error { background: var(--rose); box-shadow: 0 0 0 4px rgba(231,178,170,0.12); }
+  .empty { color: var(--faint); padding: 8px 4px; font-size: 13px; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 16px; }
+  .seg {
+    display: inline-flex;
+    padding: 3px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: rgba(255,255,255,0.03);
+  }
+  .seg label { position: relative; margin: 0; }
+  .seg input {
+    position: absolute; opacity: 0; width: 1px; height: 1px; padding: 0; border: 0;
+  }
+  .seg span {
+    display: block;
+    padding: 7px 14px;
+    border-radius: 999px;
+    color: var(--muted);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    font-size: 12px;
+  }
+  .seg input:checked + span { background: var(--ink); color: #1a1613; }
+  .seg input:focus-visible + span { box-shadow: 0 0 0 3px rgba(215,181,138,0.35); }
+  label.check {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    color: var(--muted);
+    letter-spacing: 0;
+    text-transform: none;
+    font-size: 14px;
+  }
+  label.check span { margin: 0; letter-spacing: 0; text-transform: none; color: var(--muted); font-size: 14px; }
+  #oauth {
+    margin-top: 18px;
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
+  }
+  #oauth summary {
+    cursor: pointer;
+    color: var(--muted);
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    font-size: 12px;
+    list-style: none;
+  }
+  #oauth summary::-webkit-details-marker { display: none; }
+  .actions {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    margin-top: 22px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+  }
+  #msg { min-height: 1.2em; margin: 0 0 0 auto; font-size: 13px; }
+  #msg.ok { color: var(--sage); }
+  #msg.pending { color: var(--gold); }
+  #msg.bad { color: #f0c7a2; }
+  .oauth-account {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 16px;
+    padding: 12px 14px;
+    border-radius: 14px;
+    border: 1px solid rgba(215, 181, 138, 0.28);
+    background: rgba(215, 181, 138, 0.06);
+  }
+  .oauth-account p { margin: 0; color: var(--gold); }
+  #upstream-error:empty { display: none; }
+  #upstream-error { color: var(--rose); }
+  #login {
+    max-width: 440px;
+    margin: 10vh auto 0;
+    padding: 36px 32px 28px;
+  }
+  #login p { color: var(--muted); }
+  #login .button { margin-top: 6px; }
+  .hidden { display: none !important; }
+  [hidden] { display: none !important; }
+  @media (max-width: 840px) {
+    header, main { width: min(1120px, calc(100% - 28px)); }
+    header { align-items: flex-start; flex-direction: column; }
+    .layout { grid-template-columns: 1fr; }
+    #msg { margin-left: 0; }
+    .actions { flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <p class="eyebrow">MCP proxy</p>
+    <h1>Servers</h1>
+    <p class="sub">The upstreams this gateway searches. Saving reconnects them.</p>
+  </div>
+  <div id="who"></div>
+</header>
+<main>
+  <section id="login" class="card hidden">
+    <p class="eyebrow">Private</p>
+    <h2>Sign in with Google</h2>
+    <p>Only Google accounts that already belong to this proxy can change servers.</p>
+    <p><a class="button" href="/auth/login?return_to=/admin">Sign in with Google</a></p>
+    <p class="hint">The Google OAuth client has to allow this site’s <code>/auth/callback</code> redirect.</p>
+  </section>
+  <div id="app" class="hidden">
+    <div class="layout">
+      <div class="stack">
+        <div class="card">
+          <div class="row">
+            <input id="filter" placeholder="Filter" autocomplete="off" aria-label="Filter servers">
+            <button id="add" type="button">New</button>
+          </div>
+          <ul id="list"></ul>
+        </div>
+        <form id="find" class="card">
+          <p class="eyebrow">Catalog</p>
+          <h2 style="font-size:1.35rem">Registry</h2>
+          <div class="row" style="margin-top:14px">
+            <input id="q" placeholder="Search public servers" autocomplete="off" aria-label="Search the MCP registry">
+            <button type="submit">Search</button>
+          </div>
+          <ul id="hits"></ul>
+        </form>
+      </div>
+      <form id="editor" class="card">
+        <p class="eyebrow" id="editor-kicker">Upstream</p>
+        <h2 id="editor-title">Server</h2>
+        <div id="oauth-account" class="oauth-account" hidden>
+          <p id="oauth-state"></p>
+          <button id="oauth-connect" type="button">Connect</button>
+        </div>
+        <label><span>Name</span><input id="name" required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}" autocomplete="off"></label>
+        <label><span>Description</span><input id="description" autocomplete="off"></label>
+        <div class="toolbar">
+          <div class="seg" role="radiogroup" aria-label="Transport">
+            <label><input type="radio" name="transport" value="url" checked><span>URL</span></label>
+            <label><input type="radio" name="transport" value="stdio"><span>Command</span></label>
+          </div>
+          <label class="check"><input id="readonly" type="checkbox"><span>Read only</span></label>
+        </div>
+        <div id="url-fields">
+          <label><span>URL</span><input id="url" placeholder="https://example.com/mcp" autocomplete="off"></label>
+        </div>
+        <div id="stdio-fields" hidden>
+          <label><span>Command</span><input id="command" placeholder="npx" autocomplete="off"></label>
+          <label><span>Arguments <span class="meta">one per line</span></span><textarea id="args" placeholder="-y&#10;@pkg/server"></textarea></label>
+        </div>
+        <label><span>Environment <span class="meta">KEY=value</span></span>
+          <textarea id="env" spellcheck="false" placeholder="API_TOKEN="></textarea>
+          <p id="env-hints" class="hint"></p>
+          <p class="hint">Secrets show as ••••. Leave that text to keep the current value. Delete the line to remove it.</p>
+        </label>
+        <label><span>Headers <span class="meta">KEY=value</span></span>
+          <textarea id="headers" spellcheck="false"></textarea>
+        </label>
+        <div class="row">
+          <label><span>Timeout</span><input id="timeout" placeholder="30s"></label>
+          <label><span>Cache TTL</span><input id="cache" placeholder="5m"></label>
+        </div>
+        <label><span>Allowed tools</span><input id="allowed" placeholder="get_*, list_*"></label>
+        <label><span>Blocked tools</span><input id="blocked" placeholder="delete_*"></label>
+        <details id="oauth">
+          <summary>OAuth</summary>
+          <label><span>Auth type</span>
+            <select id="auth">
+              <option value="">None</option>
+              <option value="bearer_token">Bearer token</option>
+              <option value="oauth2_pkce_per_user">OAuth per user</option>
+            </select>
+          </label>
+          <label><span>Client ID</span><input id="oauth-client" autocomplete="off"></label>
+          <label><span>Client secret</span><input id="oauth-secret" autocomplete="off"></label>
+          <label><span>Auth URL</span><input id="oauth-auth" autocomplete="off"></label>
+          <label><span>Token URL</span><input id="oauth-token" autocomplete="off"></label>
+          <label><span>Scopes</span><input id="oauth-scopes" placeholder="openid, email"></label>
+        </details>
+        <p id="upstream-error" class="hint"></p>
+        <div class="actions">
+          <button class="primary" type="submit">Save and reload</button>
+          <button id="remove" class="danger" type="button">Remove</button>
+          <p id="msg" role="alert"></p>
+        </div>
+      </form>
+    </div>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let servers = [];
+let mode = "edit";
+
+function say(text) {
+  const el = $("msg");
+  el.textContent = text || "";
+  el.className = "";
+  if (!text) return;
+  if (/saved|removed|filled/i.test(text)) el.classList.add("ok");
+  else if (/saving|removing|searching/i.test(text)) el.classList.add("pending");
+  else el.classList.add("bad");
+}
+
+async function api(path, opt) {
+  const res = await fetch(path, opt);
+  const text = await res.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch { body = { error: text }; }
+  if (res.status === 401) {
+    showLogin();
+    throw new Error("sign in required");
+  }
+  if (!res.ok) throw new Error((body && body.error) || res.statusText);
+  return body;
+}
+
+function showLogin() {
+  $("login").classList.remove("hidden");
+  $("app").classList.add("hidden");
+  $("who").textContent = "";
+}
+
+function envText(obj) {
+  return Object.keys(obj || {}).sort().map((k) => k + "=" + (obj[k] ?? "")).join("\n");
+}
+function parseEnv(text) {
+  const out = {};
+  for (const line of text.split("\n")) {
+    const t = line.trim();
+    if (!t || t.startsWith("#")) continue;
+    const i = t.indexOf("=");
+    if (i <= 0) throw new Error("use KEY=value, one per line");
+    out[t.slice(0, i).trim()] = t.slice(i + 1);
+  }
+  return out;
+}
+function lines(text) {
+  return text.split("\n").map((s) => s.trim()).filter(Boolean);
+}
+function csv(text) {
+  return text.split(",").map((s) => s.trim()).filter(Boolean);
+}
+function transport() {
+  return document.querySelector('input[name="transport"]:checked').value;
+}
+function setTransport(kind) {
+  document.querySelector(`input[name="transport"][value="${kind}"]`).checked = true;
+  $("url-fields").hidden = kind !== "url";
+  $("stdio-fields").hidden = kind !== "stdio";
+}
+
+function fill(name, cfg, hints, create) {
+  mode = create ? "create" : "edit";
+  cfg = cfg || {};
+  $("editor-kicker").textContent = create ? "New upstream" : "Upstream";
+  $("editor-title").textContent = create ? (name || "Untitled") : name;
+  $("name").value = name || "";
+  $("name").readOnly = !create;
+  $("description").value = cfg.description || "";
+  const stdio = !!(cfg.command);
+  setTransport(stdio ? "stdio" : "url");
+  $("url").value = cfg.url || cfg.serverUrl || "";
+  $("command").value = cfg.command || "";
+  $("args").value = (cfg.args || []).join("\n");
+  $("env").value = envText(cfg.env);
+  $("headers").value = envText(cfg.headers);
+  $("timeout").value = cfg.timeout || "";
+  $("cache").value = cfg.cache_ttl || "";
+  $("readonly").checked = !!cfg.read_only;
+  $("allowed").value = (cfg.allowed_tools || []).join(", ");
+  $("blocked").value = (cfg.blocked_tools || []).join(", ");
+  const oauth = cfg.oauth2 || {};
+  $("auth").value = cfg.auth_type || "";
+  $("oauth-client").value = oauth.client_id || "";
+  $("oauth-secret").value = oauth.client_secret || "";
+  $("oauth-auth").value = oauth.auth_url || "";
+  $("oauth-token").value = oauth.token_url || "";
+  $("oauth-scopes").value = (oauth.scopes || []).join(", ");
+  $("oauth").open = !!(cfg.auth_type || oauth.client_id || oauth.auth_url);
+  $("remove").hidden = create;
+  const hint = (hints || []).map((e) => (e.isRequired ? "required " : "") + e.name + (e.description ? " — " + e.description : "")).join("\n");
+  $("env-hints").textContent = hint;
+  say("");
+}
+
+function showOAuth(oauth) {
+  const box = $("oauth-account");
+  if (!oauth || !oauth.required || !oauth.connect_url) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  $("oauth-state").textContent = oauth.connected ? "Account connected" : "This server needs a sign-in";
+  const btn = $("oauth-connect");
+  btn.textContent = oauth.connected ? "Reconnect" : "Connect";
+  btn.onclick = () => { window.location = oauth.connect_url; };
+}
+
+function renderList() {
+  const q = $("filter").value.trim().toLowerCase();
+  const list = $("list");
+  list.replaceChildren();
+  for (const srv of servers) {
+    if (q && !srv.name.toLowerCase().includes(q)) continue;
+    const li = document.createElement("li");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const dot = document.createElement("span");
+    dot.className = "dot " + (srv.status || "");
+    const nameEl = document.createElement("span");
+    nameEl.className = "srv-name";
+    nameEl.textContent = srv.name;
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    let detail = (srv.tool_count || 0) + (srv.tool_count === 1 ? " tool" : " tools");
+    if (srv.oauth && srv.oauth.required && !srv.oauth.connected) detail += " · sign in";
+    if (srv.error) detail += " — " + srv.error;
+    meta.textContent = detail;
+    btn.append(dot, nameEl, meta);
+    if (mode === "edit" && srv.name === $("name").value) btn.classList.add("active");
+    btn.onclick = () => {
+      fill(srv.name, srv.config, [], false);
+      showOAuth(srv.oauth);
+      $("upstream-error").textContent = srv.error || "";
+      renderList();
+    };
+    li.append(btn);
+    list.append(li);
+  }
+  if (!list.childElementCount) {
+    const li = document.createElement("li");
+    li.className = "empty";
+    li.textContent = q ? "Nothing matches." : "No servers yet.";
+    list.append(li);
+  }
+}
+
+async function load() {
+  const me = await api("/admin/api/session");
+  $("login").classList.add("hidden");
+  $("app").classList.remove("hidden");
+  $("who").textContent = me.email;
+  const signout = document.createElement("button");
+  signout.type = "button";
+  signout.textContent = "Sign out";
+  signout.onclick = async () => {
+    await fetch("/admin/api/logout", { method: "POST" });
+    showLogin();
+  };
+  $("who").append(signout);
+  const data = await api("/admin/api/servers");
+  servers = data.servers || [];
+  renderList();
+  if (servers.length && !$("name").value) {
+    fill(servers[0].name, servers[0].config, [], false);
+    showOAuth(servers[0].oauth);
+    $("upstream-error").textContent = servers[0].error || "";
+    renderList();
+  }
+  const connected = new URLSearchParams(location.search).get("connected");
+  if (connected) {
+    history.replaceState({}, "", "/admin");
+    const match = servers.find((s) => s.name === connected);
+    if (match) {
+      fill(match.name, match.config, [], false);
+      showOAuth(match.oauth);
+      renderList();
+    }
+    say("Connected " + connected + ".");
+  }
+}
+
+document.querySelectorAll('input[name="transport"]').forEach((el) => {
+  el.onchange = () => setTransport(transport());
+});
+$("filter").oninput = renderList;
+$("add").onclick = () => {
+  fill("", {}, [], true);
+  showOAuth(null);
+  $("upstream-error").textContent = "";
+  renderList();
+  $("name").focus();
+};
+
+$("editor").onsubmit = async (ev) => {
+  ev.preventDefault();
+  say("Saving…");
+  try {
+    const name = $("name").value.trim();
+    const kind = transport();
+    const body = {
+      description: $("description").value.trim(),
+      read_only: $("readonly").checked,
+      timeout: $("timeout").value.trim(),
+      cache_ttl: $("cache").value.trim(),
+      allowed_tools: csv($("allowed").value),
+      blocked_tools: csv($("blocked").value),
+      env: parseEnv($("env").value),
+      headers: parseEnv($("headers").value),
+      auth_type: $("auth").value,
+    };
+    if (kind === "stdio") {
+      body.command = $("command").value.trim();
+      body.args = lines($("args").value);
+    } else {
+      body.url = $("url").value.trim();
+    }
+    const secret = $("oauth-secret").value;
+    const oauth = {
+      client_id: $("oauth-client").value.trim(),
+      client_secret: secret,
+      auth_url: $("oauth-auth").value.trim(),
+      token_url: $("oauth-token").value.trim(),
+      scopes: csv($("oauth-scopes").value),
+    };
+    if (body.auth_type === "oauth2_pkce_per_user" || oauth.client_id || oauth.client_secret || oauth.auth_url || oauth.token_url || oauth.scopes.length) {
+      body.oauth2 = oauth;
+    }
+    const q = mode === "create" ? "?create=1" : "";
+    await api("/admin/api/servers/" + encodeURIComponent(name) + q, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await api("/admin/api/servers");
+    servers = data.servers || [];
+    const saved = servers.find((s) => s.name === name);
+    mode = "edit";
+    if (saved) {
+      fill(saved.name, saved.config, [], false);
+      showOAuth(saved.oauth);
+      $("upstream-error").textContent = saved.error || "";
+    }
+    renderList();
+    say("Saved.");
+  } catch (err) {
+    say(err.message);
+  }
+};
+
+$("remove").onclick = async () => {
+  const name = $("name").value.trim();
+  if (!name || !confirm("Remove " + name + "?")) return;
+  say("Removing…");
+  try {
+    await api("/admin/api/servers/" + encodeURIComponent(name), { method: "DELETE" });
+    const data = await api("/admin/api/servers");
+    servers = data.servers || [];
+    if (servers[0]) {
+      fill(servers[0].name, servers[0].config, [], false);
+      showOAuth(servers[0].oauth);
+    } else {
+      fill("", {}, [], true);
+      showOAuth(null);
+    }
+    renderList();
+    say("Removed.");
+  } catch (err) {
+    say(err.message);
+  }
+};
+
+$("find").onsubmit = async (ev) => {
+  ev.preventDefault();
+  const q = $("q").value.trim();
+  say("Searching…");
+  try {
+    const data = await api("/admin/api/catalog?q=" + encodeURIComponent(q));
+    const hits = $("hits");
+    hits.replaceChildren();
+    for (const hit of data.results || []) {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const top = document.createElement("span");
+      top.className = "hit-top";
+      const title = document.createElement("span");
+      title.className = "srv-name";
+      title.textContent = hit.suggested_name;
+      const kind = document.createElement("span");
+      kind.className = "kind";
+      kind.textContent = hit.kind || "server";
+      top.append(title, kind);
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      meta.textContent = hit.description || hit.registry_name;
+      btn.append(top, meta);
+      btn.onclick = () => {
+        let name = hit.suggested_name;
+        if (servers.some((s) => s.name === name)) name = name.slice(0, 46) + "-2";
+        fill(name, hit.config, hit.env, true);
+        showOAuth(null);
+        $("upstream-error").textContent = "";
+        say("Filled from the registry. Save when it looks right.");
+      };
+      li.append(btn);
+      hits.append(li);
+    }
+    if (!hits.childElementCount) {
+      const li = document.createElement("li");
+      li.className = "empty";
+      li.textContent = "No matches.";
+      hits.append(li);
+      say("");
+    } else say("");
+  } catch (err) {
+    say(err.message);
+  }
+};
+
+load().catch((err) => { if (err.message !== "sign in required") say(err.message); });
+</script>
+</body>
+</html>
