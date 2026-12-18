@@ -32,9 +32,9 @@ func TestGoogleAuthLifecycle(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(googleUserInfo{
 				Sub:           "1234567890",
-				Email:         "cvalderruten@gmail.com",
+				Email:         "user@example.com",
 				EmailVerified: true,
-				Name:          "Camilo Valderruten",
+				Name:          "Example User",
 			})
 			return
 		}
@@ -46,7 +46,7 @@ func TestGoogleAuthLifecycle(t *testing.T) {
 		ClientID:     "mock-gcp-client-id",
 		ClientSecret: "mock-gcp-client-secret",
 		RedirectURL:  "http://localhost:8080/auth/callback",
-		AllowedUsers: []string{"cvalderruten@gmail.com"},
+		AllowedUsers: []string{"user@example.com"},
 	}
 
 	handler, err := NewGoogleAuthHandler(cfg, secretMgr, "http://localhost:8080", proxy, logger)
@@ -86,20 +86,20 @@ func TestGoogleAuthLifecycle(t *testing.T) {
 
 	// 4. Test Session Authentication
 	handler.sessionsMu.Lock()
-	handler.sessions["valid-test-session"] = "cvalderruten@gmail.com"
+	handler.sessions["valid-test-session"] = "user@example.com"
 	handler.sessionsMu.Unlock()
 
 	reqWithCookie := httptest.NewRequest(http.MethodGet, "/mcp", nil)
 	reqWithCookie.AddCookie(&http.Cookie{Name: "mcp_session", Value: "valid-test-session"})
 	email, ok := handler.AuthenticateRequest(reqWithCookie)
-	if !ok || email != "cvalderruten@gmail.com" {
-		t.Fatalf("expected session cookie auth to succeed for cvalderruten@gmail.com, got email=%s, ok=%v", email, ok)
+	if !ok || email != "user@example.com" {
+		t.Fatalf("expected session cookie auth to succeed for user@example.com, got email=%s, ok=%v", email, ok)
 	}
 
 	reqWithBearer := httptest.NewRequest(http.MethodGet, "/mcp", nil)
 	reqWithBearer.Header.Set("Authorization", "Bearer valid-test-session")
 	emailBearer, okBearer := handler.AuthenticateRequest(reqWithBearer)
-	if !okBearer || emailBearer != "cvalderruten@gmail.com" {
+	if !okBearer || emailBearer != "user@example.com" {
 		t.Fatalf("expected bearer session auth to succeed, got email=%s, ok=%v", emailBearer, okBearer)
 	}
 }
@@ -121,7 +121,7 @@ func TestGoogleGatewayVaultAuth(t *testing.T) {
 		ClientID:     "mock-client-id",
 		ClientSecret: "mock-client-secret",
 		RedirectURL:  "http://localhost:8080/auth/callback",
-		AllowedUsers: []string{"cvalderruten@gmail.com"},
+		AllowedUsers: []string{"user@example.com"},
 	}
 
 	handler, err := NewGoogleAuthHandler(cfg, secretMgr, "http://localhost:8080", proxy, logger)
@@ -132,13 +132,13 @@ func TestGoogleGatewayVaultAuth(t *testing.T) {
 	ctx := t.Context()
 
 	// 1. Initial state: caller is not authenticated
-	isAuth, err := handler.IsCallerAuthenticated(ctx, "camilo")
+	isAuth, err := handler.IsCallerAuthenticated(ctx, "alice")
 	if err != nil || isAuth {
 		t.Fatalf("expected isAuth=false for unauthenticated caller, got %v, err=%v", isAuth, err)
 	}
 
 	// 2. Put Google gateway tokens into vault
-	err = store.Put(ctx, "camilo", "__google_gateway__", &TokenSet{
+	err = store.Put(ctx, "alice", "__google_gateway__", &TokenSet{
 		AccessToken:  "mock-google-access-token",
 		RefreshToken: "mock-google-refresh-token",
 		ExpiresAt:    time.Now().Add(1 * time.Hour),
@@ -149,7 +149,7 @@ func TestGoogleGatewayVaultAuth(t *testing.T) {
 	}
 
 	// 3. Verify caller is now authenticated
-	isAuth, err = handler.IsCallerAuthenticated(ctx, "camilo")
+	isAuth, err = handler.IsCallerAuthenticated(ctx, "alice")
 	if err != nil || !isAuth {
 		t.Fatalf("expected isAuth=true for authenticated caller, got %v, err=%v", isAuth, err)
 	}

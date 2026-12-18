@@ -36,6 +36,14 @@ func WithIdentity(ctx context.Context, id string, cfg IdentityConfig) context.Co
 	})
 }
 
+// WithCallerIdentity returns a new context with the caller identity attached.
+func WithCallerIdentity(ctx context.Context, ident *CallerIdentity) context.Context {
+	if ident == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, identityContextKey{}, ident)
+}
+
 // GetCallerIdentity extracts the caller identity from the context, if present.
 func GetCallerIdentity(ctx context.Context) *CallerIdentity {
 	if val, ok := ctx.Value(identityContextKey{}).(*CallerIdentity); ok {
@@ -106,6 +114,9 @@ type Proxy struct {
 	totalCalls atomic.Uint64
 	cacheHits  atomic.Uint64
 	errors     atomic.Uint64
+
+	// toolCalls counts resolved calls per "server:tool" for search tie-breaks.
+	toolCalls sync.Map
 }
 
 // NewProxy creates a new Proxy instance.
@@ -169,13 +180,22 @@ func (p *Proxy) InitUpstreams(ctx context.Context, cfg *Config) error {
 		} else {
 			p.oauthMgr.UpdateServers(cfg.MCPServers)
 		}
-		p.oauthMgr.OnAuthorized = func(serverName string) {
+		p.oauthMgr.OnAuthorized = func(serverName, caller string) {
 			p.mu.RLock()
 			srv, ok := p.serverConfigs[serverName]
 			p.mu.RUnlock()
 			if ok {
-				p.logger.Info("re-indexing upstream server following oauth authorization", "server", serverName)
-				_, _ = p.initSingleUpstream(context.Background(), serverName, srv)
+				p.logger.Info("re-indexing upstream server following oauth authorization", "server", serverName, "caller", caller)
+				reqCtx := context.Background()
+				if caller != "" {
+					reqCtx = WithCallerIdentity(reqCtx, &CallerIdentity{ID: caller})
+				}
+				_, err := p.initSingleUpstream(reqCtx, serverName, srv)
+				if err == nil {
+					p.mu.Lock()
+					delete(p.serverErrors, serverName)
+					p.mu.Unlock()
+				}
 			}
 		}
 	}
@@ -198,6 +218,9 @@ func (p *Proxy) InitUpstreams(ctx context.Context, cfg *Config) error {
 	}
 
 	wg.Wait()
+	// Servers removed from the config still have a live client. Stdio clients
+	// are child processes; closing them here is what keeps reload from leaking.
+	p.closeRetiredUpstreams(cfg.MCPServers)
 
 	p.mu.RLock()
 	totalTools := len(p.tools)
@@ -220,15 +243,13 @@ func (p *Proxy) computeToolEmbeddings(ctx context.Context) {
 	var toolTexts []string
 
 	for key, reg := range p.tools {
-		if strings.Contains(key, ":") {
-			continue
-		}
+
 		serverDesc := p.serverDescs[reg.ServerName]
 		text := fmt.Sprintf("%s: %s - %s", reg.ServerName, reg.Tool.Name, reg.Tool.Description)
 		if serverDesc != "" {
 			text += fmt.Sprintf(" (%s)", serverDesc)
 		}
-		toolNames = append(toolNames, reg.Tool.Name)
+		toolNames = append(toolNames, key)
 		toolTexts = append(toolTexts, text)
 	}
 	p.mu.RUnlock()
@@ -298,11 +319,29 @@ func (p *Proxy) initSingleUpstream(ctx context.Context, name string, srv ServerC
 				}
 			}
 			if (srv.AuthType == "oauth2_pkce_per_user" || (p.oauthMgr != nil && p.oauthMgr.IsOAuthRequired(name))) && p.tokenStore != nil {
-				callerID := "default"
+				callerID := ""
 				if ident := GetCallerIdentity(reqCtx); ident != nil && ident.ID != "" {
 					callerID = ident.ID
 				}
+				if callerID == "" {
+					p.mu.RLock()
+					for id := range p.identities {
+						if p.HasValidToken(reqCtx, id, name) {
+							callerID = id
+							break
+						}
+					}
+					p.mu.RUnlock()
+				}
+				if callerID == "" {
+					callerID = "default"
+				}
 				if token, err := p.tokenStore.Get(reqCtx, callerID, name); err == nil && token != nil && token.AccessToken != "" {
+					if token.IsExpired(2*time.Minute) && token.RefreshToken != "" && p.oauthMgr != nil {
+						if refreshed, refErr := p.oauthMgr.RefreshToken(reqCtx, callerID, name); refErr == nil && refreshed != nil {
+							token = refreshed
+						}
+					}
 					merged["Authorization"] = "Bearer " + token.AccessToken
 				}
 			}
@@ -355,10 +394,7 @@ func (p *Proxy) initSingleUpstream(ctx context.Context, name string, srv ServerC
 	cancel()
 	if err != nil {
 		p.logger.Error("failed to initialize upstream server", "server", name, "err", err)
-		p.mu.Lock()
-		p.serverErrors[name] = err.Error()
-		delete(p.clients, name)
-		p.mu.Unlock()
+		p.noteUpstreamFailure(name, c, err)
 		_ = c.Close()
 		return nil, err
 	}
@@ -374,32 +410,82 @@ func (p *Proxy) initSingleUpstream(ctx context.Context, name string, srv ServerC
 	cancelList()
 	if err != nil {
 		p.logger.Error("failed to list tools from upstream", "server", name, "err", err)
-		p.mu.Lock()
-		p.serverErrors[name] = err.Error()
-		delete(p.clients, name)
-		p.mu.Unlock()
+		p.noteUpstreamFailure(name, c, err)
 		_ = c.Close()
 		return nil, err
 	}
 
+	old := p.installUpstream(name, c, srv, toolsResult.Tools)
+	if old != nil && old != c {
+		_ = old.Close()
+	}
+
+	p.logger.Info("connected and indexed upstream", "server", name, "tool_count", len(toolsResult.Tools))
+	return c, nil
+}
+
+// noteUpstreamFailure records an error without dropping a previous live client.
+// The new client is not in the map yet, so deleting the map entry would orphan
+// the process reload is supposed to replace.
+func (p *Proxy) noteUpstreamFailure(name string, c *client.Client, err error) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.serverErrors[name] = err.Error()
+	if existing, ok := p.clients[name]; ok && existing == c {
+		delete(p.clients, name)
+	}
+}
+
+// installUpstream swaps in a connected client and returns the previous one so
+// the caller can close it outside the lock.
+func (p *Proxy) installUpstream(name string, c *client.Client, srv ServerConfig, tools []mcp.Tool) *client.Client {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	old := p.clients[name]
 	delete(p.serverErrors, name)
 	p.clients[name] = c
-	for _, tool := range toolsResult.Tools {
-		reg := &RegisteredTool{
+	for key, reg := range p.tools {
+		if reg.ServerName == name {
+			delete(p.tools, key)
+		}
+	}
+	for _, tool := range tools {
+		p.tools[name+":"+tool.Name] = &RegisteredTool{
 			ServerName:   name,
 			Tool:         tool,
 			Client:       c,
 			ServerConfig: srv,
 		}
-		p.tools[tool.Name] = reg
-		p.tools[name+":"+tool.Name] = reg
 		p.logger.Debug("indexed tool", "server", name, "tool", tool.Name)
 	}
-	p.mu.Unlock()
+	return old
+}
 
-	p.logger.Info("connected and indexed upstream", "server", name, "tool_count", len(toolsResult.Tools))
-	return c, nil
+// closeRetiredUpstreams closes clients whose server was removed from the config.
+func (p *Proxy) closeRetiredUpstreams(keep map[string]ServerConfig) {
+	p.mu.Lock()
+	var stale []*client.Client
+	for name, c := range p.clients {
+		if _, ok := keep[name]; ok {
+			continue
+		}
+		if c != nil {
+			stale = append(stale, c)
+		}
+		delete(p.clients, name)
+		delete(p.serverConfigs, name)
+		delete(p.serverDescs, name)
+		delete(p.serverErrors, name)
+		for key, reg := range p.tools {
+			if reg.ServerName == name {
+				delete(p.tools, key)
+			}
+		}
+	}
+	p.mu.Unlock()
+	for _, c := range stale {
+		_ = c.Close()
+	}
 }
 
 // ResolveIdentity looks up a configured identity by token, API key, or ID.
@@ -451,11 +537,9 @@ func (p *Proxy) ListServers(ctx context.Context) []ServerInfo {
 	ident := GetCallerIdentity(ctx)
 
 	counts := make(map[string]int)
-	for key, reg := range p.tools {
-		if strings.Contains(key, ":") {
-			if p.isToolAccessible(ident, reg.ServerName, reg.Tool.Name) {
-				counts[reg.ServerName]++
-			}
+	for _, reg := range p.tools {
+		if p.isToolAccessible(ident, reg.ServerName, reg.Tool.Name) {
+			counts[reg.ServerName]++
 		}
 	}
 
@@ -480,8 +564,16 @@ func (p *Proxy) ListServers(ctx context.Context) []ServerInfo {
 		status := "ok"
 		errMsg := ""
 		if errStr, isErr := p.serverErrors[name]; isErr {
-			status = "error"
-			errMsg = errStr
+			callerID := ""
+			if ident != nil && ident.ID != "" {
+				callerID = ident.ID
+			}
+			if callerID != "" && p.HasValidToken(ctx, callerID, name) {
+				status = "ok"
+			} else {
+				status = "error"
+				errMsg = errStr
+			}
 		}
 		servers = append(servers, ServerInfo{
 			Name:        name,
@@ -505,12 +597,7 @@ func (p *Proxy) GetMetrics() Metrics {
 	p.mu.RLock()
 	activeUpstreams := len(p.clients)
 	failedUpstreams := len(p.serverErrors)
-	toolCount := 0
-	for k := range p.tools {
-		if !strings.Contains(k, ":") {
-			toolCount++
-		}
-	}
+	toolCount := len(p.tools)
 	p.mu.RUnlock()
 
 	p.embedMu.RLock()
@@ -530,23 +617,29 @@ func (p *Proxy) GetMetrics() Metrics {
 
 // SearchToolsFormatConcise formats search results using semantic embeddings (if enabled) or weighted lexical scoring.
 func (p *Proxy) SearchToolsFormatConcise(ctx context.Context, query string, limit int) string {
-	query = strings.TrimSpace(query)
+	return p.SearchTools(ctx, query, "", limit)
+}
 
-	// If semantic embeddings are active and query is not a wildcard, use semantic search!
+// SearchTools searches indexed tools. server restricts the search to one upstream; limit defaults to 8 and caps at 25.
+func (p *Proxy) SearchTools(ctx context.Context, query, server string, limit int) string {
+	query = strings.TrimSpace(query)
+	server = strings.TrimSpace(server)
+	limit = clampSearchLimit(limit)
+
 	p.embedMu.RLock()
 	hasEmbeddings := len(p.toolVectors) > 0
 	p.embedMu.RUnlock()
 
 	if hasEmbeddings && query != "" && query != "*" && p.embedder != nil {
-		if res, err := p.searchSemantic(ctx, query, limit); err == nil && res != "" {
+		if res, err := p.searchSemantic(ctx, query, server, limit); err == nil && res != "" {
 			return res
 		}
 	}
 
-	return p.searchLexical(ctx, query, limit)
+	return p.searchLexical(ctx, query, server, limit)
 }
 
-func (p *Proxy) searchSemantic(ctx context.Context, query string, limit int) (string, error) {
+func (p *Proxy) searchSemantic(ctx context.Context, query, server string, limit int) (string, error) {
 	queryVectors, err := p.embedder.Embed(ctx, []string{query})
 	if err != nil || len(queryVectors) == 0 || len(queryVectors[0]) == 0 {
 		return "", fmt.Errorf("embedding query failed: %w", err)
@@ -572,8 +665,11 @@ func (p *Proxy) searchSemantic(ctx context.Context, query string, limit int) (st
 		if !p.isToolAccessible(ident, reg.ServerName, reg.Tool.Name) {
 			continue
 		}
+		if server != "" && !strings.EqualFold(reg.ServerName, server) {
+			continue
+		}
 		sim := CosineSimilarity(qVec, vec)
-		if sim > 0.25 { // Relevance threshold
+		if sim > 0.45 { // Relevance threshold raised from 0.25 to eliminate noise
 			matches = append(matches, matchItem{similarity: sim, reg: reg})
 		}
 	}
@@ -585,191 +681,34 @@ func (p *Proxy) searchSemantic(ctx context.Context, query string, limit int) (st
 	}
 
 	sort.Slice(matches, func(i, j int) bool {
-		return matches[i].similarity > matches[j].similarity
-	})
-
-	if limit <= 0 || limit > len(matches) {
-		limit = len(matches)
-	}
-	if limit > 8 {
-		limit = 8
-	}
-
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Found %d matching tools via semantic search (showing top %d):\n\n", len(matches), limit))
-
-	for i := 0; i < limit; i++ {
-		t := matches[i].reg.Tool
-		server := matches[i].reg.ServerName
-		params := extractParamSignature(t.InputSchema)
-		desc := strings.TrimSpace(t.Description)
-		if len(desc) > 100 {
-			desc = desc[:97] + "..."
+		if matches[i].similarity != matches[j].similarity {
+			return matches[i].similarity > matches[j].similarity
 		}
-
-		sb.WriteString(fmt.Sprintf("- **`%s`** (%s) `[sim: %.2f]`\n", t.Name, server, matches[i].similarity))
-		if params != "" {
-			sb.WriteString(fmt.Sprintf("  `%s(%s)`\n", t.Name, params))
-		}
-		if desc != "" {
-			sb.WriteString(fmt.Sprintf("  %s\n", desc))
-		}
-		sb.WriteString("\n")
-	}
-
-	sb.WriteString("To invoke any tool above: call it via `call_tool(tool_name=\"...\")`.")
-	return sb.String(), nil
-}
-
-func (p *Proxy) searchLexical(ctx context.Context, query string, limit int) string {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-
-	ident := GetCallerIdentity(ctx)
-
-	query = strings.TrimSpace(strings.ToLower(query))
-	rawTokens := strings.Fields(query)
-
-	stopWords := map[string]bool{"a": true, "an": true, "the": true, "and": true, "or": true, "for": true, "to": true, "in": true, "of": true, "with": true, "on": true, "at": true}
-	var tokens []string
-	for _, t := range rawTokens {
-		if !stopWords[t] || len(rawTokens) == 1 {
-			tokens = append(tokens, t)
-		}
-	}
-
-	type matchItem struct {
-		score int
-		reg   *RegisteredTool
-	}
-
-	var matches []matchItem
-	seen := make(map[string]bool)
-
-	for key, reg := range p.tools {
-		if strings.Contains(key, ":") {
-			continue
-		}
-
-		if !p.isToolAccessible(ident, reg.ServerName, reg.Tool.Name) {
-			continue
-		}
-
-		score := 0
-		if query == "" || query == "*" {
-			score = 1
-		} else {
-			nameLower := strings.ToLower(reg.Tool.Name)
-			descLower := strings.ToLower(reg.Tool.Description)
-			serverLower := strings.ToLower(reg.ServerName)
-			serverDesc := strings.ToLower(p.serverDescs[reg.ServerName])
-
-			for _, t := range tokens {
-				if nameLower == t {
-					score += 15
-				} else if strings.Contains(nameLower, t) {
-					score += 8
-				}
-
-				if strings.Contains(serverLower, t) {
-					score += 5
-				}
-
-				if strings.Contains(serverDesc, t) {
-					score += 4
-				}
-
-				if strings.Contains(descLower, t) {
-					score += 2
-				}
-
-				for pName := range reg.Tool.InputSchema.Properties {
-					if strings.Contains(strings.ToLower(pName), t) {
-						score += 1
-						break
-					}
-				}
-			}
-		}
-
-		if score > 0 && !seen[reg.Tool.Name] {
-			seen[reg.Tool.Name] = true
-			matches = append(matches, matchItem{score: score, reg: reg})
-		}
-	}
-
-	if len(matches) == 0 {
-		return fmt.Sprintf("No tools found matching %q. Try broader keywords or run list_servers.", query)
-	}
-
-	sort.Slice(matches, func(i, j int) bool {
-		if matches[i].score != matches[j].score {
-			return matches[i].score > matches[j].score
+		ci := p.toolCallCount(matches[i].reg.ServerName, matches[i].reg.Tool.Name)
+		cj := p.toolCallCount(matches[j].reg.ServerName, matches[j].reg.Tool.Name)
+		if ci != cj {
+			return ci > cj
 		}
 		return matches[i].reg.Tool.Name < matches[j].reg.Tool.Name
 	})
 
-	if limit <= 0 || limit > len(matches) {
-		limit = len(matches)
-	}
-	if limit > 8 && query != "*" {
-		limit = 8
-	}
-
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Found %d matching tools (showing top %d):\n\n", len(matches), limit))
-
-	for i := 0; i < limit; i++ {
-		t := matches[i].reg.Tool
-		server := matches[i].reg.ServerName
-
-		params := extractParamSignature(t.InputSchema)
-		desc := strings.TrimSpace(t.Description)
-		if len(desc) > 100 {
-			desc = desc[:97] + "..."
-		}
-
-		sb.WriteString(fmt.Sprintf("- **`%s`** (%s)\n", t.Name, server))
-		if params != "" {
-			sb.WriteString(fmt.Sprintf("  `%s(%s)`\n", t.Name, params))
-		}
-		if desc != "" {
-			sb.WriteString(fmt.Sprintf("  %s\n", desc))
-		}
-		sb.WriteString("\n")
-	}
-
-	sb.WriteString("To invoke any tool above: call it via `call_tool(tool_name=\"...\")`.")
-	return sb.String()
-}
-
-func extractParamSignature(schema mcp.ToolInputSchema) string {
-	props := schema.Properties
-	if len(props) == 0 {
-		return ""
-	}
-
-	reqMap := make(map[string]bool)
-	for _, r := range schema.Required {
-		reqMap[r] = true
-	}
-
-	var parts []string
-	for k, v := range props {
-		typeStr := "any"
-		if vm, ok := v.(map[string]any); ok {
-			if t, ok := vm["type"].(string); ok {
-				typeStr = t
-			}
-		}
-		if reqMap[k] {
-			parts = append(parts, fmt.Sprintf("%s: %s", k, typeStr))
-		} else {
-			parts = append(parts, fmt.Sprintf("%s?: %s", k, typeStr))
+	// Relative drop-off (elbow cutoff):
+	// Keep only results within 0.12 similarity of the top result
+	topSim := matches[0].similarity
+	cutoff := topSim - 0.12
+	filtered := matches[:0]
+	for _, m := range matches {
+		if m.similarity >= cutoff {
+			filtered = append(filtered, m)
 		}
 	}
-	sort.Strings(parts)
-	return strings.Join(parts, ", ")
+	matches = filtered
+
+	ranked := make([]scoredTool, len(matches))
+	for i, m := range matches {
+		ranked[i] = scoredTool{score: float64(m.similarity), reg: m.reg}
+	}
+	return formatSearchResults("semantic", ranked, limit), nil
 }
 
 // CallTool routes a tool call to the owning upstream client with timeouts, caching, identity RBAC, and backend user mapping.
@@ -780,27 +719,17 @@ func (p *Proxy) CallTool(ctx context.Context, toolName string, args map[string]a
 
 	p.mu.RLock()
 	reg, ok := p.tools[toolName]
-	if !ok || (ident != nil && !p.isServerAccessible(ident, reg.ServerName)) {
-		found := false
-		for k, r := range p.tools {
-			if strings.Contains(k, ":") && r.Tool.Name == toolName {
-				if ident == nil || p.isServerAccessible(ident, r.ServerName) {
-					reg = r
-					found = true
-					ok = true
-					break
-				}
-			}
+	if ok {
+		p.noteToolCall(reg.ServerName, reg.Tool.Name)
+	}
+	if !ok {
+		p.mu.RUnlock()
+		p.errors.Add(1)
+		suggestions := p.findSuggestions(toolName)
+		if len(suggestions) > 0 {
+			return nil, fmt.Errorf("tool %q not found. Did you mean: %s?", toolName, strings.Join(suggestions, ", "))
 		}
-		if !found && !ok {
-			p.mu.RUnlock()
-			p.errors.Add(1)
-			suggestions := p.findSuggestions(toolName)
-			if len(suggestions) > 0 {
-				return nil, fmt.Errorf("tool %q not found. Did you mean: %s?", toolName, strings.Join(suggestions, ", "))
-			}
-			return nil, fmt.Errorf("tool %q not found across connected upstream servers", toolName)
-		}
+		return nil, fmt.Errorf("tool %q not found across connected upstream servers", toolName)
 	}
 	p.mu.RUnlock()
 
@@ -848,9 +777,22 @@ func (p *Proxy) CallTool(ctx context.Context, toolName string, args map[string]a
 	// 4. Upstream OAuth2 Per-User Consent & Token Verification
 	isOAuth := reg.ServerConfig.AuthType == "oauth2_pkce_per_user" || (p.oauthMgr != nil && p.oauthMgr.IsOAuthRequired(reg.ServerName))
 	if isOAuth {
-		callerID := "default"
+		callerID := ""
 		if ident != nil && ident.ID != "" {
 			callerID = ident.ID
+		}
+		if callerID == "" {
+			p.mu.RLock()
+			for id := range p.identities {
+				if p.HasValidToken(ctx, id, reg.ServerName) {
+					callerID = id
+					break
+				}
+			}
+			p.mu.RUnlock()
+		}
+		if callerID == "" {
+			callerID = "default"
 		}
 		if p.tokenStore != nil {
 			token, err := p.tokenStore.Get(ctx, callerID, reg.ServerName)
@@ -938,11 +880,14 @@ func (p *Proxy) CallTool(ctx context.Context, toolName string, args map[string]a
 		if execCtx.Err() == context.DeadlineExceeded {
 			return nil, fmt.Errorf("tool %q timed out after %s on upstream server %q", reg.Tool.Name, timeout, reg.ServerName)
 		}
+		if argumentValidationError(err.Error(), true) {
+			return nil, fmt.Errorf("%s\n\n%s", err.Error(), compactCallSignature(reg))
+		}
 		return nil, err
 	}
 
 	// 7. Store in Cache if configured and successful
-	if cacheKey != "" && res != nil && !res.IsError {
+	if cacheKey != "" && res != nil && !res.IsError && !argumentValidationError(callResultText(res), false) {
 		p.cacheMu.Lock()
 		p.cache[cacheKey] = cacheEntry{
 			result:    res,
@@ -951,7 +896,7 @@ func (p *Proxy) CallTool(ctx context.Context, toolName string, args map[string]a
 		p.cacheMu.Unlock()
 	}
 
-	return res, nil
+	return withArgumentSignature(reg, res), nil
 }
 
 func (p *Proxy) isServerAccessible(ident *CallerIdentity, serverName string) bool {
@@ -1051,14 +996,11 @@ func (p *Proxy) findSuggestions(name string) []string {
 	var matches []string
 	seen := make(map[string]bool)
 
-	for t, reg := range p.tools {
-		if strings.Contains(t, ":") {
-			continue
-		}
-		tLower := strings.ToLower(reg.Tool.Name)
-		if (strings.Contains(tLower, nameLower) || strings.Contains(nameLower, tLower)) && !seen[reg.Tool.Name] {
-			seen[reg.Tool.Name] = true
-			matches = append(matches, reg.Tool.Name)
+	for t := range p.tools {
+		tLower := strings.ToLower(t)
+		if (strings.Contains(tLower, nameLower) || strings.Contains(nameLower, tLower)) && !seen[t] {
+			seen[t] = true
+			matches = append(matches, t)
 			if len(matches) >= 3 {
 				break
 			}
@@ -1097,3 +1039,46 @@ func (p *Proxy) SetOAuthManager(m *OAuthManager) {
 	p.oauthMgr = m
 }
 
+// HasValidToken checks if the given caller has a valid, non-expired token for the server.
+func (p *Proxy) HasValidToken(ctx context.Context, caller, serverName string) bool {
+	if p.tokenStore == nil || caller == "" {
+		return false
+	}
+	tok, err := p.tokenStore.Get(ctx, caller, serverName)
+	if err != nil || tok == nil || tok.AccessToken == "" {
+		return false
+	}
+	if !tok.IsExpired(time.Minute) {
+		return true
+	}
+	if tok.RefreshToken != "" && p.oauthMgr != nil {
+		if refreshed, err := p.oauthMgr.RefreshToken(ctx, caller, serverName); err == nil && refreshed != nil && !refreshed.IsExpired(time.Minute) {
+			return true
+		}
+	}
+	return false
+}
+
+// EnsureServerIndexed triggers an initialization/indexing of an upstream server for the given caller if it is not currently indexed.
+func (p *Proxy) EnsureServerIndexed(ctx context.Context, serverName, caller string) error {
+	p.mu.RLock()
+	_, indexed := p.clients[serverName]
+	srv, exists := p.serverConfigs[serverName]
+	p.mu.RUnlock()
+
+	if !exists || indexed {
+		return nil
+	}
+
+	reqCtx := context.Background()
+	if caller != "" {
+		reqCtx = WithCallerIdentity(reqCtx, &CallerIdentity{ID: caller})
+	}
+	_, err := p.initSingleUpstream(reqCtx, serverName, srv)
+	if err == nil {
+		p.mu.Lock()
+		delete(p.serverErrors, serverName)
+		p.mu.Unlock()
+	}
+	return err
+}

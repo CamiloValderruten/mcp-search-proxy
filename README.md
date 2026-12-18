@@ -124,6 +124,7 @@ mcp-search-proxy -config servers.json -listen 0.0.0.0:8080
 - `GET /mcp` — SSE stream connection
 - `GET /health` — `{"status":"ok","version":"1.3.0","active_upstreams":5,"failed_upstreams":0,"indexed_tools":149}`
 - `GET /metrics` — Real-time performance statistics
+- `GET /admin` — Google-signed-in UI to add, edit, and remove upstream servers, and to search the public MCP registry
 
 ---
 
@@ -230,7 +231,7 @@ When backends require individual user OAuth authorization (e.g. GitHub, Google W
 2. **Actionable Consent Links**: If an agent attempts to invoke a tool on an unlinked server, the proxy returns a direct link:
    ```
    Authentication required: Please connect your account by opening:
-   http://localhost:8080/oauth/connect/github?caller=camilo
+   http://localhost:8080/oauth/connect/github?caller=alice
    ```
 3. **Browser PKCE Flow**: The user clicks the link, approves access on the 3rd-party service, and is redirected back to `/oauth/callback/{server}` where the proxy captures and securely vaults the tokens.
 4. **Silent Background Token Refresh**: When an access token expires, the proxy automatically exchanges the `refresh_token` against the provider's `/token` endpoint before forwarding the tool request.

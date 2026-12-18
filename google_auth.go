@@ -39,6 +39,7 @@ type googleUserInfo struct {
 type googleAuthState struct {
 	CreatedAt time.Time
 	Caller    string
+	ReturnTo  string
 }
 
 // GoogleAuthHandler handles Inbound "Sign in with Google" to authenticate AI clients and users to the proxy.
@@ -142,6 +143,7 @@ func min(a, b int) int {
 func (h *GoogleAuthHandler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	state := generateRandomString(32)
 	caller := r.URL.Query().Get("caller")
+	returnTo := safeReturnPath(r.URL.Query().Get("return_to"))
 
 	h.statesMu.Lock()
 	// Prune old states
@@ -151,7 +153,7 @@ func (h *GoogleAuthHandler) HandleLogin(w http.ResponseWriter, r *http.Request) 
 			delete(h.states, k)
 		}
 	}
-	h.states[state] = googleAuthState{CreatedAt: time.Now(), Caller: caller}
+	h.states[state] = googleAuthState{CreatedAt: time.Now(), Caller: caller, ReturnTo: returnTo}
 	h.statesMu.Unlock()
 
 	authURL, _ := url.Parse("https://accounts.google.com/o/oauth2/v2/auth")
@@ -312,6 +314,11 @@ func (h *GoogleAuthHandler) HandleCallback(w http.ResponseWriter, r *http.Reques
 		MaxAge:   86400 * 30, // 30 days
 	})
 
+	if st.ReturnTo != "" {
+		http.Redirect(w, r, st.ReturnTo, http.StatusFound)
+		return
+	}
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprintf(w, `<!DOCTYPE html>
 <html>
@@ -385,6 +392,78 @@ func (h *GoogleAuthHandler) AuthenticateRequest(r *http.Request) (string, bool) 
 	}
 
 	return "", false
+}
+
+// safeReturnPath keeps login redirects on this host. An absolute URL would
+// send the browser, and the new session, somewhere else. The query is allowed
+// to carry a client callback such as cursor:// or https://, because the
+// browser is only sent back to this server's /oauth/authorize path.
+func safeReturnPath(s string) string {
+	if s == "" || len(s) > 8192 {
+		return ""
+	}
+	if !strings.HasPrefix(s, "/") || strings.HasPrefix(s, "//") {
+		return ""
+	}
+	if strings.ContainsAny(s, "\\\r\n\x00") {
+		return ""
+	}
+	path := s
+	if i := strings.IndexByte(s, '?'); i >= 0 {
+		path = s[:i]
+	}
+	decoded, err := url.PathUnescape(path)
+	if err != nil || strings.HasPrefix(decoded, "//") || strings.Contains(decoded, "://") || strings.Contains(decoded, "\\") {
+		return ""
+	}
+	return s
+}
+
+// IsAdminEmail reports whether this signed-in Google account may edit upstreams.
+// A wildcard allowedUsers entry means any signed-in account. Otherwise the
+// account must be listed, or match an identity when no allow list is set.
+func (h *GoogleAuthHandler) IsAdminEmail(email string) bool {
+	if h == nil || email == "" || h.cfg == nil {
+		return false
+	}
+	if len(h.cfg.AllowedUsers) > 0 {
+		for _, allowed := range h.cfg.AllowedUsers {
+			if allowed == "*" || strings.EqualFold(allowed, email) {
+				return true
+			}
+		}
+		return false
+	}
+	if h.proxy == nil {
+		return false
+	}
+	h.proxy.mu.RLock()
+	defer h.proxy.mu.RUnlock()
+	for id, ident := range h.proxy.identities {
+		if ident.MatchesEmail(id, email) {
+			return true
+		}
+	}
+	return false
+}
+
+// ClearSession drops the browser session cookie and the matching in-memory token.
+func (h *GoogleAuthHandler) ClearSession(w http.ResponseWriter, r *http.Request) {
+	if h != nil {
+		if cookie, err := r.Cookie("mcp_session"); err == nil && cookie.Value != "" {
+			h.sessionsMu.Lock()
+			delete(h.sessions, cookie.Value)
+			h.sessionsMu.Unlock()
+		}
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     "mcp_session",
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		MaxAge:   -1,
+		SameSite: http.SameSiteLaxMode,
+	})
 }
 
 // HandleProtectedResourceMetadata serves RFC 9728 Protected Resource Metadata for the gateway.
