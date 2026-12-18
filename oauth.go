@@ -6,13 +6,17 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -22,7 +26,20 @@ type oauthState struct {
 	Server       string
 	CodeVerifier string
 	RedirectURI  string
+	ReturnTo     string
 	CreatedAt    time.Time
+}
+
+// savedOAuthClient is the dynamically registered client for one upstream.
+// It has to survive restarts: a new registration makes Cloudflare reject the
+// refresh token with "Client ID mismatch".
+type savedOAuthClient struct {
+	ClientID     string   `json:"client_id"`
+	ClientSecret string   `json:"client_secret,omitempty"`
+	RedirectURI  string   `json:"redirect_uri,omitempty"`
+	AuthURL      string   `json:"auth_url,omitempty"`
+	TokenURL     string   `json:"token_url,omitempty"`
+	Scopes       []string `json:"scopes,omitempty"`
 }
 
 type oauthTokenResponse struct {
@@ -49,6 +66,10 @@ type OAuthManager struct {
 
 	discoveredMu sync.RWMutex
 	discovered   map[string]*DiscoveredOAuth
+
+	clientsPath string
+	savedMu     sync.Mutex
+	saved       map[string]savedOAuthClient
 
 	OnAuthorized func(serverName, caller string)
 }
@@ -92,16 +113,98 @@ func NewOAuthManager(store TokenStore, secretMgr *SecretManager, publicURL strin
 	}
 	publicURL = strings.TrimSuffix(publicURL, "/")
 
-	return &OAuthManager{
-		store:      store,
-		secretMgr:  secretMgr,
-		publicURL:  publicURL,
-		servers:    servers,
-		logger:     logger,
-		client:     &http.Client{Timeout: 30 * time.Second},
-		states:     make(map[string]oauthState),
-		discovered: make(map[string]*DiscoveredOAuth),
+	m := &OAuthManager{
+		store:       store,
+		secretMgr:   secretMgr,
+		publicURL:   publicURL,
+		servers:     servers,
+		logger:      logger,
+		client:      &http.Client{Timeout: 30 * time.Second},
+		states:      make(map[string]oauthState),
+		discovered:  make(map[string]*DiscoveredOAuth),
+		clientsPath: oauthClientsPath(),
+		saved:       map[string]savedOAuthClient{},
 	}
+	m.loadSavedClients()
+	return m
+}
+
+func oauthClientsPath() string {
+	if p := os.Getenv("MCP_OAUTH_CLIENTS_PATH"); p != "" {
+		if p == "-" {
+			return ""
+		}
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".config", "mcp-search-proxy", "oauth-clients.json")
+}
+
+func (m *OAuthManager) loadSavedClients() {
+	if m == nil || m.clientsPath == "" {
+		return
+	}
+	data, err := os.ReadFile(m.clientsPath)
+	if err != nil {
+		return
+	}
+	var all map[string]savedOAuthClient
+	if err := json.Unmarshal(data, &all); err != nil {
+		if m.logger != nil {
+			m.logger.Warn("ignoring unreadable oauth client file", "path", m.clientsPath, "err", err)
+		}
+		return
+	}
+	m.savedMu.Lock()
+	m.saved = all
+	m.savedMu.Unlock()
+	if m.logger != nil {
+		m.logger.Info("loaded persisted oauth clients", "count", len(all))
+	}
+}
+
+func (m *OAuthManager) savedClient(server string) (savedOAuthClient, bool) {
+	m.savedMu.Lock()
+	defer m.savedMu.Unlock()
+	c, ok := m.saved[server]
+	return c, ok && c.ClientID != ""
+}
+
+func (m *OAuthManager) rememberClient(server string, disc *DiscoveredOAuth) {
+	if m == nil || m.clientsPath == "" || disc == nil || disc.ClientID == "" {
+		return
+	}
+	m.savedMu.Lock()
+	defer m.savedMu.Unlock()
+	if m.saved == nil {
+		m.saved = map[string]savedOAuthClient{}
+	}
+	prev := m.saved[server]
+	next := savedOAuthClient{
+		ClientID:     disc.ClientID,
+		ClientSecret: disc.ClientSecret,
+		RedirectURI:  fmt.Sprintf("%s/oauth/callback", m.publicURL),
+		AuthURL:      disc.AuthURL,
+		TokenURL:     disc.TokenURL,
+		Scopes:       disc.Scopes,
+	}
+	if next.ClientSecret == "" {
+		next.ClientSecret = prev.ClientSecret
+	}
+	m.saved[server] = next
+	data, err := json.MarshalIndent(m.saved, "", "  ")
+	if err != nil {
+		return
+	}
+	data = append(data, '\n')
+	tmp := m.clientsPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, m.clientsPath)
 }
 
 // UpdateServers updates the upstream server configs map on reload.
@@ -244,9 +347,16 @@ func (m *OAuthManager) DiscoverUpstreamOAuth(ctx context.Context, serverName, se
 		Scopes:              prm.ScopesSupported,
 	}
 
-	// 3. Dynamic Client Registration (RFC 7591) if supported
-	if asMeta.RegistrationEndpoint != "" {
-		callbackURL := fmt.Sprintf("%s/oauth/callback/%s", m.publicURL, url.PathEscape(serverName))
+	// Reuse the client that issued the current refresh token. Registering a
+	// new one on every restart is what makes Cloudflare demand a new sign-in.
+	if saved, ok := m.savedClient(serverName); ok && saved.ClientID != "" {
+		disc.ClientID = saved.ClientID
+		disc.ClientSecret = saved.ClientSecret
+		m.logger.Info("reusing persisted oauth client", "server", serverName, "client_id", disc.ClientID)
+	} else if asMeta.RegistrationEndpoint != "" {
+		// Must match HandleConnect. Cloudflare rejects the code exchange when
+		// the registered redirect URI and the authorize redirect URI differ.
+		callbackURL := fmt.Sprintf("%s/oauth/callback", m.publicURL)
 		dcrPayload := map[string]any{
 			"client_name":    "mcp-search-proxy",
 			"redirect_uris":  []string{callbackURL},
@@ -268,6 +378,7 @@ func (m *OAuthManager) DiscoverUpstreamOAuth(ctx context.Context, serverName, se
 			dcrResp.Body.Close()
 		}
 	}
+	m.rememberClient(serverName, disc)
 
 	m.discoveredMu.Lock()
 	m.discovered[serverName] = disc
@@ -286,36 +397,47 @@ func (m *OAuthManager) getEffectiveOAuthConfig(ctx context.Context, serverName s
 		return srv.OAuth2, nil
 	}
 
-	// Otherwise check discovered config
+	var discovered *OAuthServerConfig
 	m.discoveredMu.RLock()
 	disc, hasDisc := m.discovered[serverName]
 	m.discoveredMu.RUnlock()
-
 	if hasDisc && disc != nil && disc.AuthURL != "" && disc.TokenURL != "" {
-		return &OAuthServerConfig{
+		discovered = &OAuthServerConfig{
 			ClientID:     disc.ClientID,
 			ClientSecret: disc.ClientSecret,
 			AuthURL:      disc.AuthURL,
 			TokenURL:     disc.TokenURL,
 			Scopes:       disc.Scopes,
-		}, nil
-	}
-
-	// If server has a URL, try automatic discovery on the fly!
-	if ok && srv.GetURL() != "" {
-		disc, err := m.DiscoverUpstreamOAuth(ctx, serverName, srv.GetURL(), "")
-		if err == nil && disc != nil {
-			return &OAuthServerConfig{
-				ClientID:     disc.ClientID,
-				ClientSecret: disc.ClientSecret,
-				AuthURL:      disc.AuthURL,
-				TokenURL:     disc.TokenURL,
-				Scopes:       disc.Scopes,
-			}, nil
+		}
+	} else if ok && srv.GetURL() != "" {
+		found, err := m.DiscoverUpstreamOAuth(ctx, serverName, srv.GetURL(), "")
+		if err == nil && found != nil {
+			discovered = &OAuthServerConfig{
+				ClientID:     found.ClientID,
+				ClientSecret: found.ClientSecret,
+				AuthURL:      found.AuthURL,
+				TokenURL:     found.TokenURL,
+				Scopes:       found.Scopes,
+			}
 		}
 	}
-
-	return nil, fmt.Errorf("server %q has no oauth configuration and discovery failed", serverName)
+	if discovered == nil {
+		return nil, fmt.Errorf("server %q has no oauth configuration and discovery failed", serverName)
+	}
+	// GitHub and similar providers publish endpoints but do not register a
+	// client. Keep the discovered URLs and use the client saved on the server.
+	if ok && srv.OAuth2 != nil {
+		if srv.OAuth2.ClientID != "" {
+			discovered.ClientID = srv.OAuth2.ClientID
+		}
+		if srv.OAuth2.ClientSecret != "" {
+			discovered.ClientSecret = srv.OAuth2.ClientSecret
+		}
+		if len(srv.OAuth2.Scopes) > 0 {
+			discovered.Scopes = srv.OAuth2.Scopes
+		}
+	}
+	return discovered, nil
 }
 
 // IsOAuthRequired returns true if the server is configured with or discovered to require OAuth.
@@ -350,9 +472,10 @@ func (m *OAuthManager) HandleConnect(w http.ResponseWriter, r *http.Request) {
 
 	caller := r.URL.Query().Get("caller")
 	if caller == "" {
-		http.Error(w, "Missing 'caller' query parameter (e.g. ?caller=camilo)", http.StatusBadRequest)
+		http.Error(w, "Missing 'caller' query parameter (e.g. ?caller=alice)", http.StatusBadRequest)
 		return
 	}
+	returnTo := safeReturnPath(r.URL.Query().Get("return_to"))
 
 	ctx := r.Context()
 	oauthCfg, err := m.getEffectiveOAuthConfig(ctx, serverName)
@@ -362,10 +485,20 @@ func (m *OAuthManager) HandleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	clientID := oauthCfg.ClientID
-	if clientID != "" {
+	if clientID != "" && m.secretMgr != nil {
 		if resolved, err := m.secretMgr.ResolveTemplate(ctx, clientID); err == nil && resolved != "" {
 			clientID = resolved
 		}
+	}
+	if clientID == "" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprintf(w, `<!DOCTYPE html><html><head><meta charset="utf-8"><title>OAuth client required</title></head><body>
+<p>%s needs an OAuth client before it can sign in. This provider does not register one automatically.</p>
+<p>Create an OAuth app whose callback URL is <code>%s/oauth/callback</code>, save the client ID and client secret on this server, then connect again.</p>
+<p><a href="/admin">Back to servers</a></p>
+</body></html>`, htmlEscape(serverName), htmlEscape(m.publicURL))
+		return
 	}
 
 	stateNonce := generateRandomString(32)
@@ -381,6 +514,7 @@ func (m *OAuthManager) HandleConnect(w http.ResponseWriter, r *http.Request) {
 		Server:       serverName,
 		CodeVerifier: verifier,
 		RedirectURI:  callbackURL,
+		ReturnTo:     returnTo,
 		CreatedAt:    time.Now(),
 	}
 	m.statesMu.Unlock()
@@ -415,7 +549,9 @@ func (m *OAuthManager) HandleConnect(w http.ResponseWriter, r *http.Request) {
 
 // HandleCallback processes the upstream OAuth redirect, exchanges the code, and saves the tokens.
 func (m *OAuthManager) HandleCallback(w http.ResponseWriter, r *http.Request) {
-	serverName := strings.TrimPrefix(r.URL.Path, "/oauth/callback/")
+	// /oauth/callback has no server segment. TrimPrefix only strips when the
+	// slash after "callback" is present, so the bare path must be handled too.
+	serverName := strings.TrimPrefix(r.URL.Path, "/oauth/callback")
 	serverName = strings.Trim(serverName, "/")
 	if serverName == "" {
 		serverName = r.URL.Query().Get("server")
@@ -446,10 +582,12 @@ func (m *OAuthManager) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if serverName != "" && st.Server != serverName {
+		m.logger.Warn("oauth callback server mismatch", "path", r.URL.Path, "path_server", serverName, "state_server", st.Server)
 		http.Error(w, "State parameter does not match requested server", http.StatusForbidden)
 		return
 	}
 	serverName = st.Server
+	m.logger.Info("oauth callback received", "server", serverName, "user", st.Caller)
 
 	ctx := r.Context()
 	oauthCfg, err := m.getEffectiveOAuthConfig(ctx, serverName)
@@ -488,24 +626,30 @@ func (m *OAuthManager) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	form.Set("code_verifier", st.CodeVerifier)
 
-	tokenReq, err := http.NewRequestWithContext(ctx, http.MethodPost, oauthCfg.TokenURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Creating token request failed: %v", err), http.StatusInternalServerError)
+	if clientID == "" {
+		m.logger.Warn("oauth callback missing client id", "server", serverName, "user", st.Caller)
+		http.Error(w, "OAuth client id is missing, so the sign-in cannot be finished. Save the client id and secret, then connect again.", http.StatusBadRequest)
 		return
 	}
-	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	tokenReq.Header.Set("Accept", "application/json")
 
-	resp, err := m.client.Do(tokenReq)
+	resp, err := m.postOAuthForm(ctx, oauthCfg.TokenURL, form)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Exchanging code with token endpoint failed: %v", err), http.StatusBadGateway)
+		if connectionRefused(err) {
+			m.statesMu.Lock()
+			m.states[stateNonce] = st
+			m.statesMu.Unlock()
+		}
+		m.logger.Warn("oauth token exchange failed", "server", serverName, "user", st.Caller, "err", err)
+		// 502 is replaced by Cloudflare's own error page, which hides this message.
+		http.Error(w, fmt.Sprintf("Exchanging code with token endpoint failed: %v", err), http.StatusBadRequest)
 		return
 	}
 	defer resp.Body.Close()
 
 	respBody, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		http.Error(w, fmt.Sprintf("Token endpoint returned HTTP %d: %s", resp.StatusCode, string(respBody)), http.StatusBadGateway)
+		m.logger.Warn("oauth token endpoint rejected the code", "server", serverName, "user", st.Caller, "status", resp.StatusCode)
+		http.Error(w, fmt.Sprintf("Token endpoint returned HTTP %d: %s", resp.StatusCode, string(respBody)), http.StatusBadRequest)
 		return
 	}
 
@@ -556,6 +700,15 @@ func (m *OAuthManager) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	m.logger.Info("successfully stored oauth tokens for user and server", "user", st.Caller, "server", st.Server)
 	if m.OnAuthorized != nil {
 		go m.OnAuthorized(st.Server, st.Caller)
+	}
+
+	if back := safeReturnPath(st.ReturnTo); back != "" {
+		sep := "?"
+		if strings.Contains(back, "?") {
+			sep = "&"
+		}
+		http.Redirect(w, r, back+sep+"connected="+url.QueryEscape(serverName), http.StatusFound)
+		return
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -622,14 +775,7 @@ func (m *OAuthManager) RefreshToken(ctx context.Context, user, serverName string
 		form.Set("client_secret", clientSecret)
 	}
 
-	tokenReq, err := http.NewRequestWithContext(ctx, http.MethodPost, oauthCfg.TokenURL, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, fmt.Errorf("creating refresh request: %w", err)
-	}
-	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	tokenReq.Header.Set("Accept", "application/json")
-
-	resp, err := m.client.Do(tokenReq)
+	resp, err := m.postOAuthForm(ctx, oauthCfg.TokenURL, form)
 	if err != nil {
 		return nil, fmt.Errorf("refresh request failed: %w", err)
 	}
@@ -717,6 +863,42 @@ func (m *OAuthManager) HandleDisconnect(w http.ResponseWriter, r *http.Request) 
 		"server": serverName,
 		"user":   caller,
 	})
+}
+
+// postOAuthForm posts a token request and retries when the connection never
+// opened. A refused dial means the authorization code was not sent, so the
+// same code can be posted again.
+func (m *OAuthManager) postOAuthForm(ctx context.Context, tokenURL string, form url.Values) (*http.Response, error) {
+	var last error
+	for attempt := 0; attempt < 4; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", "application/json")
+		resp, err := m.client.Do(req)
+		if err == nil {
+			return resp, nil
+		}
+		last = err
+		if !connectionRefused(err) || attempt == 3 {
+			break
+		}
+		m.logger.Warn("oauth token endpoint refused the connection, retrying", "attempt", attempt+1, "err", err)
+		timer := time.NewTimer(time.Duration(attempt+1) * 400 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, last
+}
+
+func connectionRefused(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func htmlEscape(s string) string {

@@ -202,6 +202,8 @@ func main() {
 		"search_tools",
 		mcp.WithDescription("Search for available tools across connected upstream MCP servers accessible to your identity. Returns signatures and descriptions."),
 		mcp.WithString("query", mcp.Required(), mcp.Description("Keywords describing what you need (e.g. 'search', 'email', 'database', or '*' for all).")),
+		mcp.WithString("server", mcp.Description("Restrict the search to a single upstream server name, such as \"home-assistant\".")),
+		mcp.WithNumber("limit", mcp.Description("Maximum results to return. Defaults to 8 and cannot exceed 25.")),
 	)
 	s.AddTool(searchTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		var ident *CallerIdentity
@@ -219,7 +221,20 @@ func main() {
 		if err != nil {
 			return mcp.NewToolResultError("missing required parameter 'query'"), nil
 		}
-		summary := proxy.SearchToolsFormatConcise(ctx, query, 8)
+		server := ""
+		limit := 0
+		if args := request.GetArguments(); args != nil {
+			if s, ok := args["server"].(string); ok {
+				server = s
+			}
+			switch n := args["limit"].(type) {
+			case float64:
+				limit = int(n)
+			case int:
+				limit = n
+			}
+		}
+		summary := proxy.SearchTools(ctx, query, server, limit)
 
 		proxy.mu.RLock()
 		var unauthServers []string
@@ -524,6 +539,8 @@ func main() {
 		mux.HandleFunc("/mcp/", handleMCP)
 
 		// 5. OAuth2 Endpoints for Upstream Per-User Delegation
+		NewAdmin(proxy, googleAuthHandler, *configPath, logger).Register(mux)
+
 		if proxy.OAuthManager() != nil {
 			mux.HandleFunc("/oauth/connect/", proxy.OAuthManager().HandleConnect)
 			mux.HandleFunc("/oauth/callback", proxy.OAuthManager().HandleCallback)
@@ -659,4 +676,3 @@ func resolveCaller(ctx context.Context, cfg *Config) (context.Context, *CallerId
 	}
 	return ctx, ident, callerID
 }
-
