@@ -26,7 +26,7 @@ func TestEncryptedFileTokenStore(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Get non-existent
-	_, err = store.Get(ctx, "camilo", "github")
+	_, err = store.Get(ctx, "alice", "github")
 	if err != ErrTokenNotFound {
 		t.Fatalf("expected ErrTokenNotFound, got: %v", err)
 	}
@@ -41,7 +41,7 @@ func TestEncryptedFileTokenStore(t *testing.T) {
 		Scopes:       []string{"repo", "user"},
 	}
 
-	if err := store.Put(ctx, "camilo", "github", token); err != nil {
+	if err := store.Put(ctx, "alice", "github", token); err != nil {
 		t.Fatalf("failed to put token: %v", err)
 	}
 
@@ -55,7 +55,7 @@ func TestEncryptedFileTokenStore(t *testing.T) {
 	}
 
 	// 4. Retrieve token
-	retrieved, err := store.Get(ctx, "camilo", "github")
+	retrieved, err := store.Get(ctx, "alice", "github")
 	if err != nil {
 		t.Fatalf("failed to get token: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestEncryptedFileTokenStore(t *testing.T) {
 	}
 
 	// 5. Test ListConnections
-	connections, err := store.ListConnections(ctx, "camilo")
+	connections, err := store.ListConnections(ctx, "alice")
 	if err != nil {
 		t.Fatalf("failed to list connections: %v", err)
 	}
@@ -80,7 +80,7 @@ func TestEncryptedFileTokenStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to reload vault: %v", err)
 	}
-	reloadedToken, err := reloaded.Get(ctx, "camilo", "github")
+	reloadedToken, err := reloaded.Get(ctx, "alice", "github")
 	if err != nil || reloadedToken.AccessToken != "gho_test_access_token" {
 		t.Fatalf("failed to read reloaded token: %v", err)
 	}
@@ -92,10 +92,10 @@ func TestEncryptedFileTokenStore(t *testing.T) {
 	}
 
 	// 8. Delete token
-	if err := store.Delete(ctx, "camilo", "github"); err != nil {
+	if err := store.Delete(ctx, "alice", "github"); err != nil {
 		t.Fatalf("failed to delete token: %v", err)
 	}
-	_, err = store.Get(ctx, "camilo", "github")
+	_, err = store.Get(ctx, "alice", "github")
 	if err != ErrTokenNotFound {
 		t.Fatalf("expected ErrTokenNotFound after delete, got: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestEncryptedFileTokenStore(t *testing.T) {
 func TestVaultCorruptedFile(t *testing.T) {
 	tmpDir := t.TempDir()
 	vaultPath := filepath.Join(tmpDir, "vault.enc")
-	
+
 	// Create a corrupted vault
 	_ = os.WriteFile(vaultPath, []byte("this is not valid encrypted data"), 0600)
 
@@ -112,5 +112,3 @@ func TestVaultCorruptedFile(t *testing.T) {
 		t.Errorf("Expected error loading corrupted vault")
 	}
 }
-
-
