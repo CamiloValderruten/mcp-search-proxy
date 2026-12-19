@@ -7,10 +7,20 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func isolateSessions(t *testing.T, h *GoogleAuthHandler) {
+	t.Helper()
+	h.sessionsPath = filepath.Join(t.TempDir(), "google_sessions.json")
+	h.sessionsMu.Lock()
+	h.sessions = make(map[string]string)
+	h.sessionsMu.Unlock()
+}
 
 func TestGoogleAuthLifecycle(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -53,6 +63,7 @@ func TestGoogleAuthLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to initialize GoogleAuthHandler: %v", err)
 	}
+	isolateSessions(t, handler)
 
 	// 1. Test HandleLogin
 	recLogin := httptest.NewRecorder()
@@ -128,6 +139,7 @@ func TestGoogleGatewayVaultAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("creating handler: %v", err)
 	}
+	isolateSessions(t, handler)
 
 	ctx := t.Context()
 
@@ -174,5 +186,60 @@ func TestGoogleAuthIsEmailAllowed(t *testing.T) {
 	handlerAll := &GoogleAuthHandler{cfg: &GoogleAuthConfig{AllowedUsers: []string{"*"}}}
 	if !handlerAll.isEmailAllowed("anyone@anywhere.com") {
 		t.Errorf("expected * to allow all")
+	}
+}
+
+func TestGoogleSessionSurvivesRestart(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := &GoogleAuthConfig{
+		ClientID:     "mock-gcp-client-id",
+		ClientSecret: "mock-gcp-client-secret",
+		AllowedUsers: []string{"user@example.com"},
+	}
+	path := filepath.Join(t.TempDir(), "google_sessions.json")
+
+	first, err := NewGoogleAuthHandler(cfg, NewSecretManager(time.Minute), "http://localhost:8080", nil, logger)
+	if err != nil {
+		t.Fatalf("creating handler: %v", err)
+	}
+	first.sessionsPath = path
+	first.sessionsMu.Lock()
+	first.sessions = map[string]string{"persisted-session": "user@example.com"}
+	first.sessionsMu.Unlock()
+	first.saveSessions()
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("session file missing: %v", err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("session file mode = %o, want 0600", info.Mode().Perm())
+	}
+
+	second, err := NewGoogleAuthHandler(cfg, NewSecretManager(time.Minute), "http://localhost:8080", nil, logger)
+	if err != nil {
+		t.Fatalf("recreating handler: %v", err)
+	}
+	second.sessionsPath = path
+	second.loadSessions()
+
+	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	req.AddCookie(&http.Cookie{Name: "mcp_session", Value: "persisted-session"})
+	email, ok := second.AuthenticateRequest(req)
+	if !ok || email != "user@example.com" {
+		t.Fatalf("expected persisted session to authenticate, got email=%s ok=%v", email, ok)
+	}
+
+	rec := httptest.NewRecorder()
+	second.ClearSession(rec, req)
+
+	third, err := NewGoogleAuthHandler(cfg, NewSecretManager(time.Minute), "http://localhost:8080", nil, logger)
+	if err != nil {
+		t.Fatalf("recreating handler after logout: %v", err)
+	}
+	third.sessionsPath = path
+	third.loadSessions()
+	if _, ok := third.AuthenticateRequest(req); ok {
+		t.Fatal("expected logged-out session to stay invalid after restart")
 	}
 }

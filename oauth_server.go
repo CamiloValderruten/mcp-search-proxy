@@ -142,6 +142,17 @@ type DynamicClientRegistrationResponse struct {
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method,omitempty"`
 }
 
+func oauthTokenStorePath(clientStorePath string) string {
+	if clientStorePath == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			home = "."
+		}
+		return filepath.Join(home, ".config", "mcp-search-proxy", "oauth_tokens.db")
+	}
+	return filepath.Join(filepath.Dir(clientStorePath), "oauth_tokens.db")
+}
+
 // NewOAuthServer initializes an OAuth 2.1 authorization server.
 func NewOAuthServer(publicURL string, clientStorePath string, googleAuth *GoogleAuthHandler, proxy *Proxy, logger *slog.Logger) (*OAuthServer, error) {
 	if publicURL == "" {
@@ -156,7 +167,17 @@ func NewOAuthServer(publicURL string, clientStorePath string, googleAuth *Google
 
 	mgr := manage.NewDefaultManager()
 	mgr.MapClientStorage(cs)
-	tStore, _ := store.NewMemoryTokenStore()
+	tokenPath := oauthTokenStorePath(clientStorePath)
+	if err := os.MkdirAll(filepath.Dir(tokenPath), 0700); err != nil {
+		return nil, fmt.Errorf("creating token store directory: %w", err)
+	}
+	tStore, err := store.NewFileTokenStore(tokenPath)
+	if err != nil {
+		return nil, fmt.Errorf("creating token store: %w", err)
+	}
+	if err := os.Chmod(tokenPath, 0600); err != nil {
+		return nil, fmt.Errorf("securing token store: %w", err)
+	}
 	mgr.MapTokenStorage(tStore)
 
 	// Token lifetime policies

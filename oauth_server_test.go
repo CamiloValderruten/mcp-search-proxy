@@ -106,6 +106,7 @@ func TestOAuthServerLifecycle(t *testing.T) {
 	}
 	gHandler, err := NewGoogleAuthHandler(gAuthCfg, NewSecretManager(5*time.Minute), publicURL, nil, logger)
 	require.NoError(t, err)
+	isolateSessions(t, gHandler)
 	srv.googleAuth = gHandler
 
 	// Mock active session for testuser@example.com
@@ -233,4 +234,115 @@ func TestOAuthServerLifecycle(t *testing.T) {
 		assert.Error(t, err)
 		assert.Empty(t, userID)
 	}
+}
+
+func TestOAuthTokensSurviveRestart(t *testing.T) {
+	tempDir := t.TempDir()
+	clientsPath := filepath.Join(tempDir, "oauth_clients.json")
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	publicURL := "https://mcp.test.example.com"
+
+	srv, err := NewOAuthServer(publicURL, clientsPath, nil, nil, logger)
+	require.NoError(t, err)
+
+	regPayload := DynamicClientRegistrationRequest{
+		ClientName:              "Restart Client",
+		RedirectURIs:            []string{"https://client.example.com/callback"},
+		GrantTypes:              []string{"authorization_code", "refresh_token"},
+		ResponseTypes:           []string{"code"},
+		TokenEndpointAuthMethod: "client_secret_post",
+	}
+	data, err := json.Marshal(regPayload)
+	require.NoError(t, err)
+	regReq := httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(data))
+	regReq.Header.Set("Content-Type", "application/json")
+	regRec := httptest.NewRecorder()
+	srv.HandleRegister(regRec, regReq)
+	require.Equal(t, http.StatusCreated, regRec.Code)
+	var regResp DynamicClientRegistrationResponse
+	require.NoError(t, json.Unmarshal(regRec.Body.Bytes(), &regResp))
+
+	gAuthCfg := &GoogleAuthConfig{
+		ClientID:     "mock-google-client-id",
+		ClientSecret: "mock-google-secret",
+		AllowedUsers: []string{"testuser@example.com"},
+	}
+	gHandler, err := NewGoogleAuthHandler(gAuthCfg, NewSecretManager(5*time.Minute), publicURL, nil, logger)
+	require.NoError(t, err)
+	isolateSessions(t, gHandler)
+	srv.googleAuth = gHandler
+	sessionToken := "restart_session"
+	gHandler.sessionsMu.Lock()
+	gHandler.sessions[sessionToken] = "testuser@example.com"
+	gHandler.sessionsMu.Unlock()
+
+	codeVerifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	sum := sha256.Sum256([]byte(codeVerifier))
+	authQuery := url.Values{}
+	authQuery.Set("response_type", "code")
+	authQuery.Set("client_id", regResp.ClientID)
+	authQuery.Set("redirect_uri", "https://client.example.com/callback")
+	authQuery.Set("code_challenge", base64.RawURLEncoding.EncodeToString(sum[:]))
+	authQuery.Set("code_challenge_method", "S256")
+	authReq := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+authQuery.Encode(), nil)
+	authReq.AddCookie(&http.Cookie{Name: "mcp_session", Value: sessionToken})
+	authRec := httptest.NewRecorder()
+	srv.HandleAuthorize(authRec, authReq)
+	require.Equal(t, http.StatusFound, authRec.Code)
+	locURL, err := url.Parse(authRec.Header().Get("Location"))
+	require.NoError(t, err)
+	authCode := locURL.Query().Get("code")
+	require.NotEmpty(t, authCode)
+
+	tokenForm := url.Values{}
+	tokenForm.Set("grant_type", "authorization_code")
+	tokenForm.Set("client_id", regResp.ClientID)
+	tokenForm.Set("client_secret", regResp.ClientSecret)
+	tokenForm.Set("code", authCode)
+	tokenForm.Set("redirect_uri", "https://client.example.com/callback")
+	tokenForm.Set("code_verifier", codeVerifier)
+	tokenReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(tokenForm.Encode()))
+	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokenRec := httptest.NewRecorder()
+	srv.HandleToken(tokenRec, tokenReq)
+	require.Equal(t, http.StatusOK, tokenRec.Code)
+	var tokResp map[string]any
+	require.NoError(t, json.Unmarshal(tokenRec.Body.Bytes(), &tokResp))
+	accessToken, _ := tokResp["access_token"].(string)
+	refreshToken, _ := tokResp["refresh_token"].(string)
+	require.NotEmpty(t, accessToken)
+	require.NotEmpty(t, refreshToken)
+
+	tokenPath := filepath.Join(tempDir, "oauth_tokens.db")
+	info, err := os.Stat(tokenPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+
+	// buntdb keeps the original file locked, so reopen a copy the way a new process would.
+	restartDir := t.TempDir()
+	for _, name := range []string{"oauth_clients.json", "oauth_tokens.db"} {
+		src, err := os.ReadFile(filepath.Join(tempDir, name))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(restartDir, name), src, 0600))
+	}
+
+	restarted, err := NewOAuthServer(publicURL, filepath.Join(restartDir, "oauth_clients.json"), nil, nil, logger)
+	require.NoError(t, err)
+
+	mcpReq := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	mcpReq.Header.Set("Authorization", "Bearer "+accessToken)
+	userID, err := restarted.ValidateAccessToken(mcpReq)
+	require.NoError(t, err)
+	assert.Equal(t, "testuser@example.com", userID)
+
+	refreshForm := url.Values{}
+	refreshForm.Set("grant_type", "refresh_token")
+	refreshForm.Set("client_id", regResp.ClientID)
+	refreshForm.Set("client_secret", regResp.ClientSecret)
+	refreshForm.Set("refresh_token", refreshToken)
+	refreshReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(refreshForm.Encode()))
+	refreshReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	refreshRec := httptest.NewRecorder()
+	restarted.HandleToken(refreshRec, refreshReq)
+	require.Equal(t, http.StatusOK, refreshRec.Code)
 }

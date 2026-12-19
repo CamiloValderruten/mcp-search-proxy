@@ -54,8 +54,9 @@ type GoogleAuthHandler struct {
 	clientSecret string
 	redirectURL  string
 
-	sessionsMu sync.RWMutex
-	sessions   map[string]string // sessionToken -> email
+	sessionsMu   sync.RWMutex
+	sessions     map[string]string // sessionToken -> email
+	sessionsPath string
 
 	statesMu sync.Mutex
 	states   map[string]googleAuthState
@@ -77,6 +78,8 @@ func NewGoogleAuthHandler(cfg *GoogleAuthConfig, secretMgr *SecretManager, publi
 		sessions:  make(map[string]string),
 		states:    make(map[string]googleAuthState),
 	}
+	h.sessionsPath = defaultGoogleSessionsPath()
+	h.loadSessions()
 
 	// 1. Resolve credentials from KeyFile if specified
 	if cfg.KeyFile != "" {
@@ -137,6 +140,68 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func defaultGoogleSessionsPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = "."
+	}
+	return filepath.Join(home, ".config", "mcp-search-proxy", "google_sessions.json")
+}
+
+func (h *GoogleAuthHandler) loadSessions() {
+	if h == nil || h.sessionsPath == "" {
+		return
+	}
+	data, err := os.ReadFile(h.sessionsPath)
+	if err != nil {
+		return
+	}
+	var loaded map[string]string
+	if err := json.Unmarshal(data, &loaded); err != nil || loaded == nil {
+		if h.logger != nil {
+			h.logger.Warn("could not load google sessions file, starting fresh", "path", h.sessionsPath, "err", err)
+		}
+		return
+	}
+	h.sessionsMu.Lock()
+	h.sessions = loaded
+	h.sessionsMu.Unlock()
+}
+
+func (h *GoogleAuthHandler) saveSessions() {
+	if h == nil || h.sessionsPath == "" {
+		return
+	}
+	h.sessionsMu.RLock()
+	data, err := json.MarshalIndent(h.sessions, "", "  ")
+	h.sessionsMu.RUnlock()
+	if err != nil {
+		if h.logger != nil {
+			h.logger.Warn("failed to encode google sessions", "err", err)
+		}
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(h.sessionsPath), 0700); err != nil {
+		if h.logger != nil {
+			h.logger.Warn("failed to create google sessions directory", "path", h.sessionsPath, "err", err)
+		}
+		return
+	}
+	tmp := h.sessionsPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		if h.logger != nil {
+			h.logger.Warn("failed to persist google sessions", "path", h.sessionsPath, "err", err)
+		}
+		return
+	}
+	if err := os.Rename(tmp, h.sessionsPath); err != nil {
+		_ = os.Remove(tmp)
+		if h.logger != nil {
+			h.logger.Warn("failed to replace google sessions file", "path", h.sessionsPath, "err", err)
+		}
+	}
 }
 
 // HandleLogin initiates the browser redirect to Google OAuth.
@@ -303,6 +368,7 @@ func (h *GoogleAuthHandler) HandleCallback(w http.ResponseWriter, r *http.Reques
 	h.sessionsMu.Lock()
 	h.sessions[sessionToken] = uInfo.Email
 	h.sessionsMu.Unlock()
+	h.saveSessions()
 
 	http.SetCookie(w, &http.Cookie{
 		Name:     "mcp_session",
@@ -454,6 +520,7 @@ func (h *GoogleAuthHandler) ClearSession(w http.ResponseWriter, r *http.Request)
 			h.sessionsMu.Lock()
 			delete(h.sessions, cookie.Value)
 			h.sessionsMu.Unlock()
+			h.saveSessions()
 		}
 	}
 	http.SetCookie(w, &http.Cookie{
