@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,11 +13,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 )
 
 func TestSearchToolsFormatConcise(t *testing.T) {
@@ -808,6 +811,72 @@ func firstTool(result string) string {
 		return ""
 	}
 	return rest[:j]
+}
+
+func TestCallToolReconnectsAfterIdleSession(t *testing.T) {
+	mcpServer := server.NewMCPServer("notes", "1.0")
+	mcpServer.AddTool(mcp.NewTool("ping"), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("pong"), nil
+	})
+	httpServer := server.NewStreamableHTTPServer(mcpServer)
+	defer func() { _ = httpServer.Shutdown(context.Background()) }()
+
+	var mu sync.Mutex
+	expired := false
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var msg struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(body, &msg)
+
+		mu.Lock()
+		dead := expired
+		mu.Unlock()
+		if dead && msg.Method != "initialize" {
+			if r.Header.Get("Mcp-Session-Id") == "" {
+				http.Error(w, "Bad Request: Missing session ID", http.StatusBadRequest)
+				return
+			}
+			http.Error(w, "Session not found", http.StatusNotFound)
+			return
+		}
+		if msg.Method == "initialize" {
+			mu.Lock()
+			expired = false
+			mu.Unlock()
+		}
+		httpServer.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	p := NewProxy(slog.New(slog.NewTextHandler(io.Discard, nil)), 5*time.Second)
+	defer p.Close()
+	cfg := ServerConfig{URL: ts.URL, Timeout: "5s"}
+	if _, err := p.initSingleUpstream(context.Background(), "notes", cfg); err != nil {
+		t.Fatalf("init upstream: %v", err)
+	}
+
+	res, err := p.CallTool(context.Background(), "notes:ping", nil)
+	if err != nil {
+		t.Fatalf("first call: %v", err)
+	}
+	if got := callResultText(res); got != "pong" {
+		t.Fatalf("first call result = %q", got)
+	}
+
+	mu.Lock()
+	expired = true
+	mu.Unlock()
+
+	res, err = p.CallTool(context.Background(), "notes:ping", nil)
+	if err != nil {
+		t.Fatalf("call after idle session expiry: %v", err)
+	}
+	if got := callResultText(res); got != "pong" {
+		t.Fatalf("call after idle session expiry result = %q", got)
+	}
 }
 
 func signatureLine(result, qualified string) string {

@@ -85,7 +85,7 @@ Every tool exposed to an LLM must have its full JSON Schema injected into the sy
 ### 🛠️ Operational Excellence & Reliability
 - 🌐 **Dual-Mode Transport**: Run as a standard CLI STDIO subprocess (Claude Desktop, Cursor) or as a 24/7 background HTTP/SSE daemon (`-listen :8080`).
 - 🩺 **Transparent Upstream Error Tracking**: Failing or unauthenticated upstreams are never dropped into a silent void. They appear in `list_servers` with exact error diagnostics (`401 Unauthorized`, `connection refused`), and `/health` reports `degraded` state.
-- 🛡️ **Execution Timeouts & Auto-Reconnect**: Configurable per-server timeouts prevent hung agents. Broken pipes and severed HTTP connections automatically reconnect and retry.
+- 🛡️ **Execution Timeouts & Auto-Reconnect**: Configurable per-server timeouts prevent hung agents. Broken pipes, severed HTTP connections, and expired upstream sessions automatically reconnect and retry.
 - 🔁 **Hot-Reloading (Zero Downtime)**: Update servers in-flight via `SIGHUP` or the `reload_config` tool without restarting your agent session.
 - 📊 **Real-Time Observability**: Built-in `/health`, `/metrics`, and `get_metrics` tools report active connections, error rates, and cache hits.
 - 🧪 **Production Ready**: Extensively tested with comprehensive coverage, robust error handling, and memory leak prevention for critical enterprise workloads.
