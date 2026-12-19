@@ -852,8 +852,11 @@ func (p *Proxy) CallTool(ctx context.Context, toolName string, args map[string]a
 	}
 	res, err := reg.Client.CallTool(execCtx, req)
 
-	// 6. Auto-Reconnect Recovery on Broken Pipe
-	if err != nil && (strings.Contains(err.Error(), "broken pipe") || strings.Contains(err.Error(), "transport closed") || strings.Contains(err.Error(), "EOF")) {
+	// 6. Auto-Reconnect Recovery on Broken Pipe or an expired upstream session.
+	// Streamable HTTP servers such as Hindsight drop an idle session after 30
+	// minutes. The next call then fails with "session terminated" or
+	// "Missing session ID", and the client has to initialize again.
+	if err != nil && upstreamSessionLost(err) {
 		p.logger.Warn("upstream connection severed, attempting automatic reconnection", "server", reg.ServerName)
 		newClient, reconnErr := p.initSingleUpstream(ctx, reg.ServerName, reg.ServerConfig)
 		if reconnErr == nil {
@@ -1007,6 +1010,20 @@ func (p *Proxy) findSuggestions(name string) []string {
 		}
 	}
 	return matches
+}
+
+// upstreamSessionLost reports transport failures that a fresh initialize can fix.
+func upstreamSessionLost(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "transport closed") ||
+		strings.Contains(msg, "EOF") ||
+		strings.Contains(msg, "session terminated") ||
+		strings.Contains(msg, "Missing session ID") ||
+		strings.Contains(msg, "Session not found")
 }
 
 func (p *Proxy) Close() {
